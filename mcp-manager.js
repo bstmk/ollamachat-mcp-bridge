@@ -641,7 +641,7 @@ class McpManager {
       console.error(`[${ts()}] [manager] Refusing to spawn server "${name}"`);
       return;
     }
-    if (!Array.isArray(plan.args) || plan.args.length !== 1 || plan.args[0] !== 'mcp') {
+    if (!Array.isArray(plan.args) || plan.args[0] !== 'mcp' || !(plan.args.length === 1 || (plan.args.length === 2 && plan.args[1] === '--allow-foreground'))) {
       console.error(`[${ts()}] [manager] Refusing to spawn peekaboo with unexpected arguments`);
       return;
     }
@@ -750,6 +750,11 @@ class McpManager {
       throw err;
     }
     const { presentToolResult } = require('./security-policy');
+    if (toolName === 'inspect_ui' && args.app_target === 'Google Chrome') {
+      // Chrome web controls can sit well below Peekaboo's default AX depth.
+      // Apply fixed limits after validating the caller's arguments.
+      args = { ...args, max_depth: 50, max_elements: 250 };
+    }
     return presentToolResult(bareName, await proc.callTool(toolName, args));
   }
 }

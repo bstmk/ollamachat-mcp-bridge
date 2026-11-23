@@ -16,21 +16,6 @@
 
 const crypto = require('crypto');
 
-// In-memory session store: sessionId → { res, createdAt }
-const sessions = new Map();
-const SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
-
-// Periodic cleanup of expired sessions
-setInterval(() => {
-  const now = Date.now();
-  for (const [id, session] of sessions) {
-    if (now - session.createdAt > SESSION_TTL_MS) {
-      try { session.res.end(); } catch (_) { /* ignore */ }
-      sessions.delete(id);
-    }
-  }
-}, 60_000).unref();
-
 function createSessionId() {
   return crypto.randomUUID();
 }
@@ -73,12 +58,17 @@ function toolResultToMCPFormat(result) {
  * Create the SSE + messages route handlers.
  * @param {object} manager — McpManager instance (has getTools() and callTool())
  */
-function createSSEHandler(manager) {
+function createSSEHandler(manager, log = () => {}) {
+  const sessions = new Map();
+  let streamNumber = 0;
+
   /**
    * GET /sse — opens SSE connection, sends endpoint event with session-scoped messages URL.
    */
   function handleSSE(req, res) {
     const sessionId = createSessionId();
+    const stream = ++streamNumber;
+    const openedAt = Date.now();
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
@@ -91,21 +81,23 @@ function createSSEHandler(manager) {
     // (the Tailscale Serve URL). Do not reflect Host or X-Forwarded-* here.
     res.write(`event: endpoint\ndata: /messages?sessionId=${sessionId}\n\n`);
 
-    sessions.set(sessionId, { res, createdAt: Date.now() });
+    sessions.set(sessionId, res);
+    log(`MCP SSE stream ${stream} opened on ${req.path === '/mcp' ? '/mcp' : '/sse'}`);
 
-    // Keep-alive ping every 30s
+    // Send data before short client or proxy idle timeouts can close the stream.
     const pingInterval = setInterval(() => {
       try {
         res.write(': ping\n\n');
       } catch (_) {
         clearInterval(pingInterval);
       }
-    }, 30_000);
+    }, 5_000);
     if (typeof pingInterval.unref === 'function') pingInterval.unref();
 
-    req.on('close', () => {
+    res.once('close', () => {
       clearInterval(pingInterval);
       sessions.delete(sessionId);
+      log(`MCP SSE stream ${stream} closed after ${Date.now() - openedAt} ms`);
     });
   }
 
@@ -119,21 +111,22 @@ function createSSEHandler(manager) {
       return res.status(400).json({ error: 'Missing sessionId query parameter' });
     }
 
-    const session = sessions.get(sessionId);
-    if (!session) {
+    const stream = sessions.get(sessionId);
+    if (!stream) {
       return res.status(404).json({ error: 'Session not found or expired' });
     }
 
     const body = req.body;
     if (!body || typeof body !== 'object') {
-      return sendJSONRPCError(session.res, null, -32600, 'Invalid Request');
+      sendJSONRPCError(stream, null, -32600, 'Invalid Request');
+      return res.status(202).end();
     }
 
     const { method, params, id } = body;
 
     try {
       if (method === 'initialize') {
-        sendJSONRPCResponse(session.res, id, {
+        sendJSONRPCResponse(stream, id, {
           protocolVersion: '2024-11-05',
           capabilities: { tools: {} },
           serverInfo: {
@@ -141,9 +134,11 @@ function createSSEHandler(manager) {
             version: '1.0.0',
           },
         });
+      } else if (method === 'ping') {
+        sendJSONRPCResponse(stream, id, {});
       } else if (method === 'tools/list') {
         const tools = await manager.getTools();
-        sendJSONRPCResponse(session.res, id, {
+        sendJSONRPCResponse(stream, id, {
           tools: tools.map(toolToMCPFormat),
         });
       } else if (method === 'tools/call') {
@@ -151,20 +146,21 @@ function createSSEHandler(manager) {
         const toolArgs = params?.arguments || {};
 
         if (!toolName) {
-          return sendJSONRPCError(session.res, id, -32602, 'Missing tool name');
+          sendJSONRPCError(stream, id, -32602, 'Missing tool name');
+          return res.status(202).end();
         }
 
         const result = await manager.callTool(toolName, toolArgs);
-        sendJSONRPCResponse(session.res, id, toolResultToMCPFormat(result));
+        sendJSONRPCResponse(stream, id, toolResultToMCPFormat(result));
       } else if (method === 'notifications/initialized') {
         // Client confirms initialization — no response needed per spec
         // Just acknowledge with HTTP 202
         res.status(202).json({});
       } else {
-        sendJSONRPCError(session.res, id, -32601, `Method not found: ${method}`);
+        sendJSONRPCError(stream, id, -32601, `Method not found: ${method}`);
       }
     } catch (err) {
-      sendJSONRPCError(session.res, id, -32603, err.message);
+      sendJSONRPCError(stream, id, -32603, err.message);
     }
 
     // Always close the HTTP response for /messages — responses go via SSE

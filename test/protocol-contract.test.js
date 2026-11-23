@@ -73,6 +73,56 @@ function request({ port, method, path, headers, body }) {
   });
 }
 
+test('the configured MCP URL accepts a legacy SSE probe and keeps Streamable HTTP POST', async () => {
+  const manager = { async getTools() { return []; } };
+  const { app } = createApp({ policy: policy(), manager });
+  const server = await listenHttp(app, { host: '127.0.0.1', port: 0 });
+  const port = server.address().port;
+  const accept = { Accept: 'text/event-stream' };
+  try {
+    for (const headers of [
+      trusted(),
+      trusted({ ...accept, 'Mcp-Protocol-Version': '2025-06-18' }),
+      trusted({ ...accept, 'Mcp-Session-Id': 'modern-session' }),
+      trusted({ ...accept, 'Last-Event-Id': 'resume-cursor' }),
+    ]) {
+      assert.equal((await request({ port, method: 'GET', path: '/mcp', headers })).status, 405);
+    }
+    assert.equal((await request({ port, method: 'GET', path: '/mcp', headers: accept })).status, 403);
+
+    await new Promise((resolve, reject) => {
+      const req = http.get({
+        host: '127.0.0.1', port, path: '/mcp', headers: trusted(accept),
+      }, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          body += chunk;
+          if (res.statusCode === 200 && !body.includes('\n\n')) return;
+          res.destroy();
+          try {
+            assert.equal(res.statusCode, 200);
+            assert.match(res.headers['content-type'], /^text\/event-stream/);
+            assert.match(body, /^event: endpoint\ndata: \/messages\?sessionId=/);
+            resolve();
+          } catch (error) { reject(error); }
+        });
+      });
+      req.setTimeout(2000, () => req.destroy(new Error('SSE probe timed out')));
+      req.on('error', reject);
+    });
+
+    const post = await request({
+      port, method: 'POST', path: '/mcp', headers: trusted(),
+      body: { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    });
+    assert.equal(post.status, 200);
+    assert.equal(post.json.result.protocolVersion, '2025-06-18');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('discovery responses keep the public upstream shapes and the chat tools field is forwarded', async () => {
   diagnostics.reset();
   const hits = [];

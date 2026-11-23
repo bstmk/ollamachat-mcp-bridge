@@ -204,7 +204,7 @@ test('disabled proxy and denied Ollama routes never open the upstream', async ()
         ['DELETE', '/api/delete'],
         ['POST', '/api/blobs/sha256:abc'],
         ['POST', '/api/embed'],
-        ['GET', '/api/ps'],
+        ['POST', '/api/ps'],
         ['POST', '/v1/embeddings'],
         ['POST', '/v1/completions'],
         ['POST', '/v1/responses'],
@@ -272,6 +272,38 @@ test('disabled proxy and denied Ollama routes never open the upstream', async ()
       assert.equal(textBody.status, 415);
     });
     assert.equal(mock.hits.length, 0);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('running models are read-only and retain all identity protections', async () => {
+  const mock = await startMock((hit) => {
+    assert.equal(hit.method, 'GET');
+    assert.equal(hit.url, '/api/ps');
+    assert.equal(hit.body, '');
+    assert.equal(hit.headers.authorization, undefined);
+    assert.equal(hit.headers.cookie, undefined);
+    assert.equal(hit.headers['tailscale-user-login'], undefined);
+    hit.res.writeHead(200, { 'Content-Type': 'application/json' });
+    hit.res.end(JSON.stringify({ models: [{ name: 'test-model' }] }));
+  });
+  try {
+    await withBridge(true, mock.openUpstream, async (port) => {
+      const response = await request({ port, method: 'GET', path: '/api/ps', headers: trusted() });
+      assert.equal(response.status, 200);
+      assert.deepEqual(response.json, { models: [{ name: 'test-model' }] });
+      for (const headers of [undefined, trusted({ 'Tailscale-User-Login': 'other@example.com' }),
+        trusted({ 'Tailscale-Funnel-Request': '?1' }), trusted({ Origin: 'https://evil.example' })]) {
+        const denied = await request({ port, method: 'GET', path: '/api/ps', headers });
+        assert.equal(denied.status, 403);
+      }
+      for (const method of ['POST', 'PUT', 'DELETE']) {
+        const denied = await request({ port, method, path: '/api/ps', headers: trusted() });
+        assert.equal(denied.status, 403);
+      }
+      assert.equal(mock.hits.length, 1);
+    });
   } finally {
     await mock.close();
   }

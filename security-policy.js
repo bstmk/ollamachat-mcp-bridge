@@ -30,12 +30,11 @@ const REQUIRED_ARGS = ['mcp'];
 /** Reviewed against Peekaboo source/docs for 4.9.x. Not executed on macOS. */
 const PEEKABOO_MINIMAL = Object.freeze(['permissions']);
 
-/** Screenshot, launch, click, and type. Not a blanket mutating-tool switch. */
-const PEEKABOO_GUI = Object.freeze(['image', 'app', 'click', 'type']);
+/** GUI controls and exact-window inspection for input targeting. */
+const PEEKABOO_GUI = Object.freeze(['image', 'app', 'click', 'type', 'inspect_ui', 'window']);
 
 const PEEKABOO_SENSITIVE = Object.freeze([
   'list',
-  'inspect_ui',
   'see',
   'image',
   'verify_state',
@@ -56,7 +55,6 @@ const PEEKABOO_MUTATING = Object.freeze([
   'drag',
   'move',
   'app',
-  'window',
   'menu',
   'clipboard',
   'paste',
@@ -113,6 +111,8 @@ const TOP_LEVEL_FIELDS = new Set([
   'identityMode',
   'allowSensitiveObservation',
   'allowGuiControls',
+  'allowChromeNavigation',
+  'allowAppQuit',
   'allowMutatingTools',
   'ollamaProxy',
   'peekaboo',
@@ -189,15 +189,11 @@ function validateCommand(command) {
 }
 
 function validateArgs(args) {
-  if (!Array.isArray(args) || args.length !== REQUIRED_ARGS.length) {
-    throw new PolicyError('peekaboo.args must be exactly ["mcp"]');
+  if (!Array.isArray(args) || args[0] !== 'mcp' ||
+      !(args.length === 1 || (args.length === 2 && args[1] === '--allow-foreground'))) {
+    throw new PolicyError('peekaboo.args must be ["mcp"] or ["mcp", "--allow-foreground"]');
   }
-  for (let i = 0; i < REQUIRED_ARGS.length; i += 1) {
-    if (args[i] !== REQUIRED_ARGS[i]) {
-      throw new PolicyError('peekaboo.args must be exactly ["mcp"]');
-    }
-  }
-  return REQUIRED_ARGS.slice();
+  return args.slice();
 }
 
 function validateToolList(tools, flags) {
@@ -342,6 +338,8 @@ function normalizePolicy(raw) {
     'allowSensitiveObservation',
     false
   );
+  const allowChromeNavigation = assertBoolean(raw.allowChromeNavigation, 'allowChromeNavigation', false);
+  const allowAppQuit = assertBoolean(raw.allowAppQuit, 'allowAppQuit', false);
   const allowGuiControls = assertBoolean(raw.allowGuiControls, 'allowGuiControls', false);
   const allowMutatingTools = assertBoolean(raw.allowMutatingTools, 'allowMutatingTools', false);
   const ollamaProxy = assertBoolean(raw.ollamaProxy, 'ollamaProxy', false);
@@ -413,6 +411,8 @@ function normalizePolicy(raw) {
     identityMode,
     allowSensitiveObservation,
     allowGuiControls,
+    allowChromeNavigation,
+    allowAppQuit,
     allowMutatingTools,
     ollamaProxy,
     peekaboo: Object.freeze({
@@ -643,8 +643,29 @@ function toolAllowed(policy, toolName) {
   return policy.peekaboo.tools.includes(parts.bare);
 }
 
-function denyTool() {
-  const err = new Error('Tool denied');
+// Window IDs the bridge itself resolved for type_in_app (an allowed, non-blocked
+// app). Foreground typing is accepted only for these, for a few seconds.
+const FOREGROUND_TYPE_WINDOWS = new Map();
+const FOREGROUND_TYPE_TTL_MS = 5000;
+
+function authorizeForegroundTypeWindow(windowId, now = Date.now()) {
+  if (!Number.isInteger(windowId) || windowId < 1 || windowId > 4294967295) return false;
+  FOREGROUND_TYPE_WINDOWS.set(windowId, now + FOREGROUND_TYPE_TTL_MS);
+  return true;
+}
+
+function foregroundTypeWindowAuthorized(windowId, now = Date.now()) {
+  const expires = FOREGROUND_TYPE_WINDOWS.get(windowId);
+  if (expires === undefined) return false;
+  if (expires < now) {
+    FOREGROUND_TYPE_WINDOWS.delete(windowId);
+    return false;
+  }
+  return true;
+}
+
+function denyTool(message = 'Tool denied') {
+  const err = new Error(message);
   err.statusCode = 403;
   err.denied = true;
   return err;
@@ -662,7 +683,31 @@ function blockedAppTarget(value) {
   return BLOCKED_APP_NAMES.has(bare);
 }
 
-function narrowedInputSchema(bare) {
+function narrowedInputSchema(bare, policy) {
+  if (bare === 'window') {
+    return {
+      type: 'object',
+      additionalProperties: false,
+      required: ['action', 'app'],
+      properties: {
+        action: { type: 'string', enum: ['list'] },
+        app: { type: 'string', enum: ['Google Chrome'] },
+      },
+    };
+  }
+  if (bare === 'inspect_ui') {
+    return {
+      type: 'object',
+      additionalProperties: false,
+      required: ['app_target', 'window_id'],
+      properties: {
+        app_target: { type: 'string', minLength: 1, maxLength: 200, description: 'Explicit application name or PID:PROCESS_ID.' },
+        window_id: { type: 'integer', minimum: 1, maximum: 4294967295, description: 'Exact CoreGraphics window ID owned by app_target.' },
+        fresh: { type: 'boolean', const: true },
+        include_elements: { type: 'boolean', const: true, description: 'Return structured element information.' },
+      },
+    };
+  }
   if (bare === 'image') {
     return {
       type: 'object',
@@ -682,7 +727,8 @@ function narrowedInputSchema(bare) {
       additionalProperties: false,
       required: ['action'],
       properties: {
-        action: { type: 'string', enum: ['launch'] },
+        action: { type: 'string', enum: policy?.allowAppQuit ? ['launch', 'quit'] : ['launch'] },
+        ...(policy?.allowAppQuit ? { force: { type: 'boolean', const: false } } : {}),
         name: { type: 'string' },
         bundleId: { type: 'string' },
         waitUntilReady: { type: 'boolean' },
@@ -693,15 +739,13 @@ function narrowedInputSchema(bare) {
     return {
       type: 'object',
       additionalProperties: false,
+      required: ['snapshot'],
       properties: {
         query: { type: 'string' },
-        on: { type: 'string' },
+        on: { type: 'string', description: 'Exact element ID copied from the fresh inspection result.' },
         coords: { type: 'string' },
-        snapshot: { type: 'string' },
+        snapshot: { type: 'string', description: 'Required Snapshot ID from a fresh inspection of the exact target window. For Chrome, call inspect_chrome_window first.' },
         wait_for: { type: 'number' },
-        double: { type: 'boolean' },
-        right: { type: 'boolean' },
-        background: { type: 'boolean' },
         pid: { type: 'number' },
       },
     };
@@ -710,7 +754,7 @@ function narrowedInputSchema(bare) {
     return {
       type: 'object',
       additionalProperties: false,
-      required: ['text'],
+      required: ['text', 'snapshot'],
       properties: {
         text: { type: 'string' },
         on: { type: 'string' },
@@ -742,6 +786,24 @@ function prepareToolCall(policy, toolName, args) {
     if (Object.keys(input).length > 0) throw denyTool();
     return { name: `peekaboo__${bare}`, bare, args: {} };
   }
+  if (bare === 'window') {
+    if (input.action !== 'list' || input.app !== 'Google Chrome' ||
+        Object.keys(input).some((key) => key !== 'action' && key !== 'app')) throw denyTool();
+    return { name: 'peekaboo__window', bare, args: { action: 'list', app: 'Google Chrome' } };
+  }
+  if (bare === 'inspect_ui') {
+    const target = shortString(input.app_target, 200);
+    if (!target || target !== target.trim() || /^(frontmost|menubar|screen)$/i.test(target)) throw denyTool();
+    if (target.includes(':') && !/^PID:[1-9][0-9]*$/.test(target)) throw denyTool();
+    if (!Number.isInteger(input.window_id) || input.window_id < 1 || input.window_id > 4294967295) throw denyTool();
+    if (input.fresh !== undefined && input.fresh !== true) throw denyTool();
+    if (blockedAppTarget(target)) throw denyTool();
+    if (input.include_elements !== undefined && input.include_elements !== true) throw denyTool();
+    if (Object.keys(input).some((key) => !['app_target', 'window_id', 'fresh', 'include_elements'].includes(key))) throw denyTool();
+    const args = { app_target: target, window_id: input.window_id, fresh: true };
+    if (input.include_elements) args.include_elements = true;
+    return { name: `peekaboo__${bare}`, bare, args };
+  }
   if (bare === 'image') {
     const next = { format: 'data' };
     if (input.app_target !== undefined) {
@@ -768,6 +830,16 @@ function prepareToolCall(policy, toolName, args) {
     return { name: `peekaboo__${bare}`, bare, args: next };
   }
   if (bare === 'app') {
+    if (input.action === 'quit') {
+      const target = shortString(input.name ?? input.bundleId, 200);
+      if (!policy.allowAppQuit || !target || target !== target.trim() ||
+          /[:/\\,\x00-\x1f\x7f]/.test(target) || /^(all|[0-9]+)$/i.test(target)) throw denyTool();
+      if (input.bundleId !== undefined && !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(target)) throw denyTool();
+      if (input.name !== undefined && input.bundleId !== undefined) throw denyTool();
+      if (input.force !== undefined && input.force !== false) throw denyTool();
+      if (Object.keys(input).some((key) => !['action', 'name', 'bundleId', 'force'].includes(key))) throw denyTool();
+      return { name: 'peekaboo__app', bare, args: { action: 'quit', name: target, force: false } };
+    }
     if (input.action !== 'launch') throw denyTool();
     const name = input.name === undefined ? null : shortString(input.name, 200);
     const bundleId = input.bundleId === undefined ? null : shortString(input.bundleId, 200);
@@ -777,9 +849,11 @@ function prepareToolCall(policy, toolName, args) {
     if ((name && blockedAppTarget(name)) || (bundleId && blockedAppTarget(bundleId))) throw denyTool();
     if (input.waitUntilReady !== undefined && typeof input.waitUntilReady !== 'boolean') throw denyTool();
     for (const key of Object.keys(input)) {
+      if (key === 'foreground' && policy.peekaboo.args.includes('--allow-foreground') && input.foreground === true) continue;
       if (!['action', 'name', 'bundleId', 'waitUntilReady'].includes(key)) throw denyTool();
     }
     const next = { action: 'launch' };
+    if (policy.peekaboo.args.includes('--allow-foreground')) next.foreground = true;
     if (name) next.name = name;
     if (bundleId) next.bundleId = bundleId;
     if (input.waitUntilReady !== undefined) next.waitUntilReady = input.waitUntilReady;
@@ -796,24 +870,20 @@ function prepareToolCall(policy, toolName, args) {
     if (input.coords !== undefined && (!next.coords || !/^[0-9]+(?:\.[0-9]+)?,[0-9]+(?:\.[0-9]+)?$/.test(next.coords))) {
       throw denyTool();
     }
-    if (input.snapshot !== undefined && !next.snapshot) throw denyTool();
-    if (!next.query && !next.on && !next.coords) throw denyTool();
+    if (!next.snapshot) {
+      throw denyTool('A click requires a fresh window snapshot. For Chrome call inspect_chrome_window, then retry with its Snapshot ID as snapshot and the intended element ID as on. For other apps use peekaboo__inspect_ui.');
+    }
+    if ([next.query, next.on, next.coords].filter(Boolean).length !== 1) throw denyTool();
     if (input.wait_for !== undefined) {
       if (typeof input.wait_for !== 'number' || input.wait_for < 0 || input.wait_for > 10000) throw denyTool();
       next.wait_for = input.wait_for;
-    }
-    for (const key of ['double', 'right', 'background']) {
-      if (input[key] !== undefined) {
-        if (typeof input[key] !== 'boolean') throw denyTool();
-        next[key] = input[key];
-      }
     }
     if (input.pid !== undefined) {
       if (!Number.isInteger(input.pid) || input.pid <= 0) throw denyTool();
       next.pid = input.pid;
     }
     for (const key of Object.keys(input)) {
-      if (!['query', 'on', 'coords', 'snapshot', 'wait_for', 'double', 'right', 'background', 'pid'].includes(key)) {
+      if (!['query', 'on', 'coords', 'snapshot', 'wait_for', 'pid'].includes(key)) {
         throw denyTool();
       }
     }
@@ -827,7 +897,12 @@ function prepareToolCall(policy, toolName, args) {
       next.on = shortString(input.on, 32);
       if (!next.on) throw denyTool();
     }
-    if (input.snapshot !== undefined) {
+    const foregroundWindow = input.foreground === true && input.snapshot === undefined && input.on === undefined &&
+      policy.peekaboo.args.includes('--allow-foreground') && foregroundTypeWindowAuthorized(input.window_id);
+    if (foregroundWindow) {
+      next.window_id = input.window_id;
+      next.foreground = true;
+    } else {
       next.snapshot = shortString(input.snapshot, 80);
       if (!next.snapshot) throw denyTool();
     }
@@ -844,6 +919,7 @@ function prepareToolCall(policy, toolName, args) {
       next.wpm = input.wpm;
     }
     for (const key of Object.keys(input)) {
+      if (foregroundWindow && ['window_id', 'foreground'].includes(key)) continue;
       if (!['text', 'on', 'snapshot', 'delay', 'profile', 'wpm'].includes(key)) throw denyTool();
     }
     return { name: `peekaboo__${bare}`, bare, args: next };
@@ -931,4 +1007,6 @@ module.exports = {
   prepareToolCall,
   presentToolResult,
   peekabooSpawnPlan,
+  blockedAppTarget,
+  authorizeForegroundTypeWindow,
 };
